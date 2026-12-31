@@ -39,22 +39,22 @@ class UserSubscription(Model):
             f': {self.person.full_name} ' \
             f'- {self.category.slug}'
 
-    def subscribe(self):
+    def _grant_delivery(self, created):
         """
-        Custom create method to sync database and communication-store
-        entries
+        Add the person to the communication store
+        :param created: whether subscribing created the row, which is then
+        removed on a failure, as settings never subscribes to a stored row again
         :return: success True/False
         """
 
-        # The row is written first so that a failing Redis write rolls it back,
-        # rather than leaving the two stores disagreeing
+        row = self.__class__.objects.filter(
+            person=self.person,
+            category=self.category,
+            action=self.action,
+        )
         try:
-            with transaction.atomic():
-                self.__class__.objects.get_or_create(
-                    person=self.person,
-                    category=self.category,
-                    action=self.action,
-                )
+            # The same transaction may have unsubscribed the person again
+            if row.exists():
                 Subscription(
                     category_slug=self.category.slug,
                     person_id=self.person.id,
@@ -65,9 +65,42 @@ class UserSubscription(Model):
                 'Could not subscribe person %s to %s for %s',
                 self.person_id, self.category.slug, self.action,
             )
+            if created:
+                row.delete()
             return False
 
         return True
+
+    def subscribe(self):
+        """
+        Custom create method to sync database and communication-store
+        entries
+        :return: success True/False, not counting the communication store
+        when called inside a transaction, as that is written on its commit
+        """
+
+        # Delivery is granted on commit of the outermost transaction, never
+        # earlier, so that a rollback cannot leave someone being delivered to
+        # with no row behind it
+        granted = []
+        try:
+            with transaction.atomic():
+                _, created = self.__class__.objects.get_or_create(
+                    person=self.person,
+                    category=self.category,
+                    action=self.action,
+                )
+                transaction.on_commit(
+                    lambda: granted.append(self._grant_delivery(created))
+                )
+        except Exception:
+            logger.exception(
+                'Could not subscribe person %s to %s for %s',
+                self.person_id, self.category.slug, self.action,
+            )
+            return False
+
+        return all(granted)
 
     def unsubscribe(self):
         """

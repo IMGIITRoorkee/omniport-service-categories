@@ -7,9 +7,12 @@ Run from the service folder with
 
 import logging
 import unittest
+from unittest import mock
 
 import service
 from django.contrib.auth.models import User
+from django.db import DatabaseError, connection, transaction
+from django.db.models import QuerySet
 from django.test import TransactionTestCase
 
 from categories.models import Category, UserSubscription
@@ -149,6 +152,62 @@ class WriteTestCase(SubscriptionTestCase):
         self.assertFalse(self.subscription('a').unsubscribe())
 
         self.assertStored('a')
+
+    def test_saving_again_repairs_a_failed_save(self):
+        self.redis_down()
+        self.save_settings('a')
+        service.redis_server.connected = True
+
+        self.save_settings('a')
+
+        self.assertStored('a')
+        self.assertDelivered('a')
+
+    def test_a_failed_commit_delivers_nothing(self):
+        with mock.patch.object(connection, 'commit', side_effect=DatabaseError):
+            self.assertFalse(self.subscription('a').subscribe())
+
+        self.assertStored()
+        self.assertDelivered()
+
+    def test_a_failed_delete_changes_nothing(self):
+        self.subscription('a').subscribe()
+
+        with mock.patch.object(QuerySet, 'delete', side_effect=DatabaseError):
+            self.assertFalse(self.subscription('a').unsubscribe())
+
+        self.assertStored('a')
+        self.assertDelivered('a')
+
+
+class OuterTransactionTestCase(SubscriptionTestCase):
+    """
+    A caller that is in a transaction of its own
+    """
+
+    def test_a_rollback_delivers_nothing(self):
+        with transaction.atomic():
+            self.subscription('a').subscribe()
+            transaction.set_rollback(True)
+
+        self.assertStored()
+        self.assertDelivered()
+
+    def test_unsubscribing_after_subscribing_delivers_nothing(self):
+        with transaction.atomic():
+            self.subscription('a').subscribe()
+            self.subscription('a').unsubscribe()
+
+        self.assertStored()
+        self.assertDelivered()
+
+    def test_a_failed_subscribe_does_not_fail_the_caller(self):
+        self.redis_down()
+
+        with transaction.atomic():
+            self.subscription('a').subscribe()
+
+        self.assertStored()
 
 
 if __name__ == '__main__':

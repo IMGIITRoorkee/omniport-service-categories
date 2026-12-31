@@ -1,0 +1,50 @@
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Subscription tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - uses: actions/checkout@v4
+      with:
+        repository: IMGIITRoorkee/omniport-backend
+        path: backend
+        persist-credentials: false
+
+    - uses: actions/setup-python@v5
+      with:
+        # The interpreter the django image ships
+        python-version: '3.10'
+
+    - name: Install Poetry
+      run: pipx install poetry==1.8.5
+
+    # The lock file of the backend decides the versions. Only the tests use
+    # fakeredis, which is not in it.
+    - name: Install the dependencies
+      run: |
+        poetry export --directory backend --format constraints.txt --without-hashes --output constraints.txt
+        pip install --constraint constraints.txt django django-mptt django-redis swapper fakeredis==2.20.1
+
+    - name: Run the test suite
+      run: python -m unittest discover --start-directory tests --verbose
+
+    - name: Byte-compile the package
+      run: python -m compileall -q management models redisdb serializers utils views
